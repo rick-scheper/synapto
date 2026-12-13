@@ -11,7 +11,7 @@
       "name": "synapto",
       "source": "./plugin",
       "description": "Turn what your coding agent just built into an interactive lesson.",
-      "version": "0.1.0"
+      "version": "0.2.0"
     }
   ]
 }
