@@ -12,7 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from synapto.bundle.models import Exercise, Lesson, Quiz
+from synapto.bundle.models import Exercise, Lesson, Quiz, Series, Steps
 from synapto.store import LessonStore
 
 
@@ -46,23 +46,36 @@ class ReviewProgress(BaseModel):
     """1 for an open decision lesson, which completes once its choice is reviewed; else 0."""
 
 
+class BuildProgress(BaseModel):
+    steps: int
+    """Steps the learner ticked off."""
+    total: int
+    extended: bool
+    """Whether the extension's tests passed in the learner's project."""
+
+
 class Progress(BaseModel):
     value: float
-    """Answered questions, passed exercises and a done review, as a fraction of all of them (0…1).
+    """Answered questions, passed exercises, a done review, ticked build steps and a passed
+    extension, as a fraction of all of them (0…1).
 
     0 for a lesson with none of them: it has nothing to complete.
     """
     quiz: QuizProgress
     exercises: ExerciseProgress
     review: ReviewProgress
+    build: BuildProgress | None = None
+    """None unless this is a build lesson."""
 
 
 class LessonSummary(BaseModel):
     """One lesson in the Library."""
 
     id: str
-    kind: Literal["debrief", "decision"]
+    kind: Literal["debrief", "decision", "build"]
     mode: Literal["guided", "open"] | None
+    series: Series | None
+    """The course a build lesson belongs to."""
     title: str
     summary: str
     created_at: str
@@ -80,7 +93,7 @@ class LessonSummary(BaseModel):
 def staleness(lesson: Lesson) -> Staleness:
     """Compare the ``source.files`` hashes in ``lesson.json`` with the files in the repo now.
 
-    A lesson without source files (a decision lesson) has nothing to go stale.
+    A lesson without source files (a decision or build lesson) has nothing to go stale.
     """
     if lesson.source is None or not lesson.source.files:
         return Staleness(stale=False, repo_missing=False, changed=[])
@@ -99,6 +112,10 @@ def staleness(lesson: Lesson) -> Staleness:
 
 def load_quiz(store: LessonStore, lesson_id: str) -> Quiz:
     return Quiz.model_validate_json((store.lesson_dir(lesson_id) / "quiz.json").read_bytes())
+
+
+def load_steps(store: LessonStore, lesson_id: str) -> Steps:
+    return Steps.model_validate_json((store.lesson_dir(lesson_id) / "steps.json").read_bytes())
 
 
 def exercise_ids(store: LessonStore, lesson_id: str) -> list[str]:
@@ -121,14 +138,23 @@ def progress(store: LessonStore, lesson: Lesson) -> Progress:
     passed = sum(any(r.passed for r in runs.get(eid, ())) for eid in exercises)
     reviewable = lesson.mode == "open"
     reviewed = int(reviewable and store.verdict(lesson.id) is not None)
-    total = len(questions) + len(exercises) + reviewable
+    build = build_progress(store, lesson) if lesson.kind == "build" else None
+    total = len(questions) + len(exercises) + reviewable + (build.total + 1 if build else 0)
+    done = len(answers) + passed + reviewed + (build.steps + build.extended if build else 0)
     return Progress(
-        value=(len(answers) + passed + reviewed) / total if total else 0.0,
+        value=done / total if total else 0.0,
         quiz=QuizProgress(answered=len(answers), correct=sum(a.correct for a in answers.values()),
                           total=len(questions)),
         exercises=ExerciseProgress(passed=passed, total=len(exercises)),
         review=ReviewProgress(reviewed=reviewed, total=int(reviewable)),
+        build=build,
     )
+
+
+def build_progress(store: LessonStore, lesson: Lesson) -> BuildProgress:
+    steps = {s.id for s in load_steps(store, lesson.id).steps}
+    return BuildProgress(steps=len(steps & store.steps_done(lesson.id)), total=len(steps),
+                         extended=any(c.passed for c in store.extension_checks(lesson.id)))
 
 
 def update_completion(store: LessonStore, lesson: Lesson) -> None:
@@ -140,7 +166,7 @@ def update_completion(store: LessonStore, lesson: Lesson) -> None:
 def summarise(store: LessonStore, lesson: Lesson, opened_at: str | None) -> LessonSummary:
     source = lesson.source
     return LessonSummary(
-        id=lesson.id, kind=lesson.kind, mode=lesson.mode, title=lesson.title, summary=lesson.summary,
+        id=lesson.id, kind=lesson.kind, mode=lesson.mode, series=lesson.series, title=lesson.title, summary=lesson.summary,
         created_at=lesson.created_at.isoformat(), difficulty=lesson.difficulty,
         concepts=lesson.concepts, repo_path=source.repo_path if source else None,
         branch=source.branch if source else None, head_commit=source.head_commit if source else None,

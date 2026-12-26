@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sqlite3
+import tempfile
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -81,11 +82,39 @@ CREATE TABLE IF NOT EXISTS decision_verdicts (
     adr_path     TEXT,
     reviewed_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS build_steps_done (
+    lesson_id TEXT NOT NULL,
+    step_id   TEXT NOT NULL,
+    done_at   TEXT NOT NULL,
+    PRIMARY KEY (lesson_id, step_id)
+);
+CREATE TABLE IF NOT EXISTS extension_approaches (
+    lesson_id  TEXT PRIMARY KEY,
+    approach   TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS extension_checks (
+    lesson_id TEXT NOT NULL,
+    passed    INTEGER NOT NULL,
+    n_passed  INTEGER NOT NULL,
+    n_total   INTEGER NOT NULL,
+    ran_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS extension_hints (
+    lesson_id TEXT PRIMARY KEY,
+    shown     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS extension_give_ups (
+    lesson_id   TEXT PRIMARY KEY,
+    gave_up_at  TEXT NOT NULL
+);
 """
 
 # Every table keyed by ``lesson_id``: what the learner did in a lesson.
 _LEARNER_TABLES = ("quiz_answers", "exercise_runs", "exercise_drafts", "notebook_copies",
-                   "data_slot_values", "lesson_status", "decision_choices", "decision_verdicts")
+                   "data_slot_values", "lesson_status", "decision_choices", "decision_verdicts",
+                   "build_steps_done", "extension_approaches", "extension_checks",
+                   "extension_hints", "extension_give_ups")
 
 
 def synapto_home() -> Path:
@@ -152,7 +181,7 @@ class LessonStore:
 
     def connect(self) -> sqlite3.Connection:
         self.home.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.db_path)
+        db = sqlite3.connect(self.db_path, timeout=30)  # several agents may publish at once
         db.executescript(_SCHEMA)
         return db
 
@@ -180,26 +209,37 @@ class LessonStore:
             raise LessonExistsError(lesson.id, self.free_id(lesson.id))
 
         target = self.lesson_dir(lesson.id)
-        staging = self.lessons_dir / f".staging-{lesson.id}"
-        old = self.lessons_dir / f".old-{lesson.id}"
-        for leftover in (staging, old):
-            shutil.rmtree(leftover, ignore_errors=True)
         self.lessons_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(bundle, staging, ignore=_SCRATCH)
+        # A folder of our own, so agents publishing at the same time can't touch each other's copy.
+        with tempfile.TemporaryDirectory(prefix=".publish-", dir=self.lessons_dir, ignore_cleanup_errors=True) as tmp:
+            staging, old = Path(tmp, "new"), Path(tmp, "old")
+            shutil.copytree(bundle, staging, ignore=_SCRATCH)
 
-        # Move the folder inside the transaction, so a failed move rolls back the index row.
-        with closing(self.connect()) as db, db:
-            db.execute(
-                "INSERT OR REPLACE INTO lessons VALUES (?, ?, ?, ?, ?, ?)",
-                # A decision lesson may have no repo yet; it's indexed under "".
-                (lesson.id, lesson.title, lesson.source.repo_path if lesson.source else "",
-                 lesson.created_at.isoformat(),
-                 json.dumps(lesson.concepts), lesson.difficulty),
-            )
-            if target.exists():
-                target.rename(old)
-            staging.rename(target)
-        shutil.rmtree(old, ignore_errors=True)
+            # Move the folder inside the transaction, so a failed move rolls back the index row.
+            with closing(self.connect()) as db, db:
+                db.execute(
+                    "INSERT OR REPLACE INTO lessons VALUES (?, ?, ?, ?, ?, ?)",
+                    # A decision lesson may have no repo yet; it's indexed under "".
+                    (lesson.id, lesson.title, lesson.source.repo_path if lesson.source else "",
+                     lesson.created_at.isoformat(),
+                     json.dumps(lesson.concepts), lesson.difficulty),
+                )
+                # The INSERT holds the write lock, so nobody can take the id after this check.
+                taken = target.exists() and not force
+                if taken:
+                    db.rollback()
+                else:
+                    replaces = target.exists()
+                    if replaces:
+                        target.rename(old)
+                    try:
+                        staging.rename(target)
+                    except OSError:
+                        if replaces:
+                            old.rename(target)  # or it would be deleted with our folder
+                        raise
+        if taken:
+            raise LessonExistsError(lesson.id, self.free_id(lesson.id))
         return target
 
     def remove(self, lesson_id: str) -> bool:
@@ -364,6 +404,63 @@ class LessonStore:
             db.execute("INSERT OR REPLACE INTO decision_verdicts VALUES (?, ?, ?, ?)",
                        (lesson_id, verdict.verdict_json, verdict.adr_path, verdict.reviewed_at))
         return verdict
+
+    def steps_done(self, lesson_id: str) -> set[str]:
+        """The build steps the learner ticked off."""
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT step_id FROM build_steps_done WHERE lesson_id = ?", (lesson_id,)).fetchall()
+        return {row[0] for row in rows}
+
+    def set_step_done(self, lesson_id: str, step_id: str, done: bool) -> None:
+        with closing(self.connect()) as db, db:
+            if done:
+                db.execute("INSERT OR IGNORE INTO build_steps_done VALUES (?, ?, ?)", (lesson_id, step_id, _now()))
+            else:
+                db.execute("DELETE FROM build_steps_done WHERE lesson_id = ? AND step_id = ?", (lesson_id, step_id))
+
+    def approach(self, lesson_id: str) -> str:
+        """How the learner said they'd approach the extension; empty if they didn't."""
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT approach FROM extension_approaches WHERE lesson_id = ?", (lesson_id,)).fetchone()
+        return row[0] if row else ""
+
+    def save_approach(self, lesson_id: str, approach: str) -> None:
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO extension_approaches VALUES (?, ?, ?)", (lesson_id, approach, _now()))
+
+    def record_check(self, lesson_id: str, passed: bool, n_passed: int, n_total: int) -> ExerciseRun:
+        """Record one run of the extension's tests against the learner's project."""
+        run = ExerciseRun(passed, n_passed, n_total, _now())
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT INTO extension_checks VALUES (?, ?, ?, ?, ?)",
+                       (lesson_id, int(passed), n_passed, n_total, run.ran_at))
+        return run
+
+    def extension_checks(self, lesson_id: str) -> list[ExerciseRun]:
+        """Every check of the extension, oldest first."""
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT passed, n_passed, n_total, ran_at FROM extension_checks "
+                              "WHERE lesson_id = ? ORDER BY ran_at, rowid", (lesson_id,)).fetchall()
+        return [ExerciseRun(bool(ok), n_passed, n_total, at) for ok, n_passed, n_total, at in rows]
+
+    def hints_shown(self, lesson_id: str) -> int:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT shown FROM extension_hints WHERE lesson_id = ?", (lesson_id,)).fetchone()
+        return row[0] if row else 0
+
+    def set_hints_shown(self, lesson_id: str, shown: int) -> None:
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO extension_hints VALUES (?, ?)", (lesson_id, shown))
+
+    def gave_up(self, lesson_id: str) -> bool:
+        """Whether the learner asked to see the extension's answer without passing."""
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM extension_give_ups WHERE lesson_id = ?",
+                              (lesson_id,)).fetchone() is not None
+
+    def record_give_up(self, lesson_id: str) -> None:
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR IGNORE INTO extension_give_ups VALUES (?, ?)", (lesson_id, _now()))
 
 
 def _now() -> str:

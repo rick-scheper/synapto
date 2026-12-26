@@ -33,6 +33,19 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 import synapto
 from synapto.bundle.decisions import Decisions, parse_decisions
 from synapto.bundle.models import Exercise, Lesson, Part
+from synapto.server.build import (
+    BuildState,
+    CheckResult,
+    ExtensionState,
+    StartFiles,
+    StartLockedError,
+    build_state,
+    check_work,
+    extension_state,
+    public_file,
+    show_hint,
+    start_files,
+)
 from synapto.server.decide import Choice, DecisionError, DecisionState, decision_state, record_choice
 from synapto.server.lessons import (
     LessonSummary,
@@ -42,6 +55,7 @@ from synapto.server.lessons import (
     exercise_ids,
     load_exercise,
     load_quiz,
+    load_steps,
     progress,
     staleness,
     summarise,
@@ -88,6 +102,14 @@ class LessonDetail(BaseModel):
 class ChoiceRequest(BaseModel):
     option_id: str
     reasoning: str
+
+
+class StepDone(BaseModel):
+    done: bool
+
+
+class Approach(BaseModel):
+    text: str
 
 
 class AnswerRequest(BaseModel):
@@ -279,12 +301,59 @@ def create_app(
 
     @app.get("/api/lessons/{lesson_id}/files/{path:path}")
     def get_file(lesson_id: str, path: str) -> FileResponse:
-        lesson_or_404(lesson_id)
+        lesson = lesson_or_404(lesson_id)
         root = store.lesson_dir(lesson_id).resolve()
         target = (root / path).resolve()
-        if not target.is_relative_to(root) or not target.is_file():
+        if (not target.is_relative_to(root) or not target.is_file()
+                or (lesson.kind == "build" and not public_file(target.relative_to(root)))):
             raise HTTPException(404, f"no file {path!r} in lesson {lesson_id!r}")
         return FileResponse(target)
+
+    @app.get("/api/lessons/{lesson_id}/build")
+    def get_build(lesson_id: str) -> BuildState:
+        return build_state(store, part_or_404(lesson_id, "build"))
+
+    @app.put("/api/lessons/{lesson_id}/build/steps/{step_id}")
+    def put_step(lesson_id: str, step_id: str, body: StepDone) -> BuildState:
+        lesson = part_or_404(lesson_id, "build")
+        if step_id not in {s.id for s in load_steps(store, lesson_id).steps}:
+            raise HTTPException(404, f"no step {step_id!r} in lesson {lesson_id!r}")
+        store.set_step_done(lesson_id, step_id, body.done)
+        update_completion(store, lesson)
+        return build_state(store, lesson)
+
+    @app.get("/api/lessons/{lesson_id}/build/start")
+    def get_start(lesson_id: str, spoil: bool = False) -> StartFiles:
+        try:
+            return start_files(store, part_or_404(lesson_id, "build"), spoil)
+        except StartLockedError as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    @app.get("/api/lessons/{lesson_id}/extension")
+    def get_extension(lesson_id: str) -> ExtensionState:
+        return extension_state(store, part_or_404(lesson_id, "extend"))
+
+    @app.put("/api/lessons/{lesson_id}/extension/approach", status_code=204)
+    def put_approach(lesson_id: str, body: Approach) -> None:
+        part_or_404(lesson_id, "extend")
+        store.save_approach(lesson_id, body.text)
+
+    @app.post("/api/lessons/{lesson_id}/extension/hint")
+    def post_hint(lesson_id: str) -> ExtensionState:
+        return show_hint(store, part_or_404(lesson_id, "extend"))
+
+    @app.post("/api/lessons/{lesson_id}/extension/check")
+    def post_check(lesson_id: str) -> CheckResult:
+        lesson = part_or_404(lesson_id, "extend")
+        result = check_work(store, lesson)
+        update_completion(store, lesson)
+        return result
+
+    @app.post("/api/lessons/{lesson_id}/extension/give-up")
+    def post_give_up(lesson_id: str) -> ExtensionState:
+        lesson = part_or_404(lesson_id, "extend")
+        store.record_give_up(lesson_id)
+        return extension_state(store, lesson)
 
     @app.post("/api/lessons/{lesson_id}/quiz/{question_id}/answer")
     def answer(lesson_id: str, question_id: str, body: AnswerRequest) -> AnswerResult:

@@ -22,6 +22,8 @@ Synapto is a local learning hub. Right after an agent has built something, the d
 
 Synapto also teaches choices *before* anything is built ([ADR-0008](adr/0008-decision-lessons.md)). With `/decide "<question>"` (for example "which database fits this project?") the agent researches the best candidates and publishes a **decision lesson**: the problem space, the candidates compared on criteria that matter for this project, and a quiz. In **guided** mode the lesson leads to the agent's recommendation. In **open** mode the developer makes the choice and writes down why. Then `/decide review` has the agent challenge that reasoning and give its own opinion, which it wrote down before the developer chose.
 
+Synapto also makes lessons in which the learner **writes the code themselves** ([ADR-0009](adr/0009-build-lessons.md)). `/debrief build <what to teach>` publishes a **build lesson**: an overview in plain terms, every step to type in their own editor with its reason, and then an extension they work out alone. Its answer stays locked until they pass, check three times or give up. Build lessons can form a numbered course.
+
 ### Goals
 
 - A lesson is generated with one command, after the build, from the actual diff and conversation.
@@ -131,6 +133,8 @@ A lesson has one or more **parts**, chosen by the developer at `/debrief` time a
 | `quiz` | `quiz.json` |
 | `rebuild` | `exercises/` |
 | `options` | `options.json` (decision lessons only, §5.7) |
+| `build` | `steps.json`, plus `start/` unless the project starts empty (build lessons only, §5.8) |
+| `extend` | `extension/` (build lessons only, §5.8) |
 
 ```
 <lesson-id>/
@@ -194,9 +198,10 @@ A lesson has one or more **parts**, chosen by the developer at `/debrief` time a
 ```
 
 - `parts` is optional and defaults to all five. It must not be empty or repeat a part.
-- `kind` is `debrief` (the default) or `decision`. A decision lesson also has `question` (the developer's question, in their words) and `mode` (`guided` or `open`), and its `parts` holds `options` plus optionally `explain` and `quiz`; its default is `["explain", "options", "quiz"]`. A debrief lesson can't have `question`, `mode` or the `options` part.
+- `kind` is `debrief` (the default), `decision` or `build`. A decision lesson also has `question` (the developer's question, in their words) and `mode` (`guided` or `open`), and its `parts` holds `options` plus optionally `explain` and `quiz`; its default is `["explain", "options", "quiz"]`. A debrief lesson can't have `question`, `mode` or the `options` part.
 - `source` is required for a debrief lesson. A decision lesson may leave it out (there may be no repo yet); when it's given, `source.files` may be empty.
-- `environment` is required only when `parts` has `notebook` or `rebuild`.
+- A build lesson has exactly the parts `explain`, `build` and `extend`. It needs `source` and `environment`, with `source.files` empty and `environment.cwd` equal to `source.repo_path`. Only a build lesson can have `series` (`{id, title, number}`, its place in a course) and `requires` (project-relative paths the code needs but the bundle must not contain).
+- For the other kinds, `environment` is required only when `parts` has `notebook` or `rebuild`.
 - `source.files[].sha256` lets the hub show a "code has changed since this lesson" banner when the repo has moved on.
 - `data_slots[].kind` is one of `file`, `dir`, `string` or `number`. A `default` must point inside the bundle (a fixture) or be a literal value.
 - `difficulty` is one of `beginner`, `intermediate` or `advanced`. `created_at` must include a timezone. `environment.python`, `environment.cwd` and `source.repo_path` are absolute paths; `source.files[].path` and `extra_sys_path` entries are relative.
@@ -352,6 +357,24 @@ The `options` part of a decision lesson: the candidates, the criteria they're co
 - `strengths` and `weaknesses` each have at least one entry. `links` is optional.
 - `recommendation.option` is one of the option ids. In open mode the hub hides the recommendation until the review is done (§6.1).
 
+### 5.8 `steps.json`, `start/` and `extension/`
+
+The parts of a build lesson. [`build-format.md`](../plugin/skills/debrief/build-format.md) has the full format with examples; this is the design.
+
+`start/` holds the project's source files as they are when the lesson begins. `steps.json` is `{steps: [...]}`, an ordered list. Every step has an `id`, `title`, `why` (Markdown) and `kind`:
+
+| kind | fields | the validator |
+|---|---|---|
+| `edit` | `file`, `action` (`create`, `insert_after`, `replace`, `append`), `anchor`, `code`, `notes` (`[{lines, text}]`) | makes the edit |
+| `command` | `run`, optional `expect` | doesn't run it: it may change the learner's venv or repo |
+| `checkpoint` | `run`, `expect` (`{shows, exit_code, contains}`), `timeout`, `manual` | runs it and compares the output, unless `manual` gives a reason not to |
+
+An `anchor` is one or more whole lines with their indentation, and matches exactly once. Trailing whitespace and line endings don't count.
+
+`extension/` holds `extension.json` (`title`, `prompt`, `interface`, `files`, `difficulty`, `hints`, `timeout`), `test_extension.py`, and `solution/` with each changed file in full plus `solution.md`.
+
+Lessons of a course connect through the **end state** (`start/` + steps + solution), which `synapto validate --emit` writes: it is the next lesson's `start/`.
+
 ## 6. The `/debrief` skill
 
 It ships in `plugin/skills/debrief/SKILL.md`. It takes an optional argument for scope: `/debrief`, `/debrief since a1b2c3d`, `/debrief src/pointtools/downsample.py`, optionally preceded by the parts to make: `/debrief only explain,quiz since a1b2c3d`.
@@ -367,6 +390,8 @@ Steps:
 7. **Publish.** Run `synapto publish <bundle>` and give the developer the lesson URL plus a two-line summary.
 
 The bundle is written to a temporary working directory, never into the project repo.
+
+`/debrief build <what to teach>` makes a build lesson instead. `SKILL.md` then hands over to `build-format.md`, which holds the steps, the format and the quality bar. A model can't invoke the skill, so that file also works for an agent that only reads it, with a brief and without a conversation.
 
 ### 6.1 The `/decide` skill
 
@@ -403,7 +428,7 @@ Reviewing (`/decide review <id>`):
 | command | does |
 |---|---|
 | `synapto serve [--port 8765] [--open] [--reload]` | starts the hub on `127.0.0.1`. `--reload` first stops the hub already running on that port |
-| `synapto validate <bundle>` | runs all checks in §8 and prints errors as `file:location: message`. Exit code 0 means valid |
+| `synapto validate <bundle> [--emit DIR]` | runs all checks in §8 and prints errors as `file:location: message`. Exit code 0 means valid. For a valid build lesson, `--emit` writes the end state (§5.8) to a new or empty folder |
 | `synapto publish <bundle> [--force]` | validates, copies to the store and indexes it. Fails if the id exists, unless `--force` |
 | `synapto list [--repo PATH]` | lists lessons |
 | `synapto open <id>` | opens the lesson in the browser, starting `serve` if needed |
@@ -432,9 +457,10 @@ Also checked, because they make errors easier to act on:
 - **Exercises (static):** the folder count is 1–3; each has all four files; `stub.py` and `solution.py` define `function` with identical signatures; `test_exercise.py` imports from `candidate`; `stub.py` is importable when the tests run.
 - **Data slots:** a `file` or `dir` default exists in the bundle.
 - **Markdown:** `explanation.md` and `decisions.md` aren't empty.
+- **Build lessons:** the validator does what the learner will do, in a temp copy of `start/` with the `requires` paths linked in. It makes every edit in order (an anchor that is missing or ambiguous, or creating a file that exists, is an error naming the step), runs the checkpoints, and checks that edited Python files parse at each checkpoint and at the end. The extension's tests must fail after the steps and pass once the solution is applied. The learner's own installed project is kept out of these runs (ADR-0009). A `requires` path, a link, or any file that isn't part of the format is an error.
 - **Decision lessons:** `options.json` matches §5.7, and `parts` holds only `explain`, `options` and `quiz`.
 
-Warnings (they don't fail validation): a Mermaid block fails to parse (checked with the hub's own Mermaid, run in Node; without `node` on PATH the blocks go unchecked, which is itself a warning), a cell takes more than 30 seconds to run, or a single test passes against `stub.py` (while others fail).
+Warnings (they don't fail validation): a Mermaid block fails to parse (checked with the hub's own Mermaid, run in Node; without `node` on PATH the blocks go unchecked, which is itself a warning), a cell takes more than 30 seconds to run, or a single test passes against `stub.py` (while others fail). In a build lesson: more than 25 lines of code without notes, more than 5 steps without a checkpoint, no checkpoint after the last edit, a `manual` checkpoint, or a single extension test that passes before the solution.
 
 The validator reports every issue it can find in one run. Cells run in order and execution stops at the first failing cell. The notebook and exercises run only when `lesson.json` is valid and its environment is usable; otherwise the CLI says they were skipped.
 
@@ -450,7 +476,7 @@ FastAPI, served by uvicorn and bound to `127.0.0.1` only. It also serves the bui
 | GET | `/api/lessons/{id}` | `lesson.json` plus progress, staleness and the latest quiz answers; records that the lesson was opened |
 | DELETE | `/api/lessons/{id}` | deletes the lesson, its progress and its kernel, like `synapto remove` |
 | GET | `/api/lessons/{id}/decisions` | `decisions.md` parsed into one record per decision (§5.3), with the raw Markdown kept for sections that don't follow the template |
-| GET | `/api/lessons/{id}/files/{path}` | raw bundle files (markdown, svg, fixtures) |
+| GET | `/api/lessons/{id}/files/{path}` | raw bundle files (markdown, svg, fixtures). For a build lesson, only `explanation.md` and `diagrams/` |
 | GET / PUT | `/api/lessons/{id}/notebook` | the learner's working copy. GET falls back to the original |
 | POST | `/api/lessons/{id}/notebook/reset` | discards the working copy |
 | GET / PUT | `/api/lessons/{id}/data-slots` | data slot values chosen by the learner |
@@ -464,6 +490,14 @@ FastAPI, served by uvicorn and bound to `127.0.0.1` only. It also serves the bui
 | GET / PUT | `/api/lessons/{id}/exercises/{eid}/draft` | the learner's in-progress code. GET falls back to `stub.py` |
 | GET | `/api/lessons/{id}/decision` | a decision lesson's question, mode, criteria, options, recommendation, choice and review. In open mode `recommendation` is `null` until the review is done |
 | PUT | `/api/lessons/{id}/choice` | records the developer's choice in an open decision lesson, body `{option_id, reasoning}`. Returns 409 for a guided lesson, an unknown option, empty reasoning, or once the review is done |
+| GET | `/api/lessons/{id}/build` | a build lesson's steps, the ticked ones, and what the learner's project lacks for the first step |
+| PUT | `/api/lessons/{id}/build/steps/{step_id}` | ticks or unticks a step, body `{done}` |
+| GET | `/api/lessons/{id}/build/start` | the reference `start/` files. Returns 409 while they give away an earlier lesson's locked answer, unless `?spoil=true` |
+| GET | `/api/lessons/{id}/extension` | the extension, the hints shown so far, the checks, and the answer: `null` until it's unlocked |
+| PUT | `/api/lessons/{id}/extension/approach` | saves the learner's own plan, body `{text}` |
+| POST | `/api/lessons/{id}/extension/hint` | reveals the next hint |
+| POST | `/api/lessons/{id}/extension/check` | runs the extension's tests against the learner's project → per-test results |
+| POST | `/api/lessons/{id}/extension/give-up` | unlocks the answer without a pass |
 | GET | `/api/progress` | totals across lessons and concepts |
 | POST | `/api/shutdown` | stops the server; used by `synapto serve --reload` |
 
@@ -481,6 +515,8 @@ For each exercise run:
 1. Create a temp dir. Write the learner's code to `candidate.py` and copy `test_exercise.py` there.
 2. Run `<environment.python> -m pytest -q --junitxml=report.xml` with `cwd=temp`, `PYTHONPATH=<environment.cwd>/<extra_sys_path>`, and a 60-second timeout. JUnit XML avoids requiring an extra pytest plugin in the project venv.
 3. Return each test's name, status and a trimmed failure message.
+
+A build lesson's extension runs the same way, without `candidate.py`: the temp dir holds only `test_extension.py`, and the learner's project (`extra_sys_path`, then its root) is on `PYTHONPATH`. A run without test results, for example because `pytest` is missing, doesn't count as a check. Synapto itself writes nothing to the project. `SYNAPTO_PROJECT` is the project's root.
 
 ## 10. Storage
 
@@ -502,6 +538,11 @@ SQLite tables:
 - `lesson_status(lesson_id, opened_at, completed_at)`
 - `decision_choices(lesson_id, option_id, reasoning, decided_at)`
 - `decision_verdicts(lesson_id, verdict_json, adr_path, reviewed_at)`
+- `build_steps_done(lesson_id, step_id, done_at)`
+- `extension_approaches(lesson_id, approach, updated_at)`
+- `extension_checks(lesson_id, passed, n_passed, n_total, ran_at)`
+- `extension_hints(lesson_id, shown)`
+- `extension_give_ups(lesson_id, gave_up_at)`
 
 Published bundles are immutable. Everything the learner changes lives in SQLite, so "reset" is always possible.
 
@@ -516,7 +557,7 @@ Published bundles are immutable. Everything the learner changes lives in SQLite,
 
 Pages:
 
-- **Library:** lesson cards grouped by repo, with concept filters, progress rings and a staleness badge. Decision lessons carry a "Decision" badge, and those without a repo are grouped under "Not yet built".
+- **Library:** lesson cards grouped by repo, with concept filters, progress rings and a staleness badge. Decision lessons carry a "Decision" badge, and those without a repo are grouped under "Not yet built". Build lessons carry a "Build" badge, and those of a course are listed together in order.
 - **Lesson**, under a "flight plan" header: status lights (stale, repo missing, uncommitted changes, complete), the source, and a route with a waypoint for each of its parts that shows how far along each part is. Once the header scrolls away, a slim strip keeps the route in view, and each part ends with a button to the next one. The header also has a "Delete lesson" button (with confirmation). A lesson without a quiz or exercises shows no progress. In an open decision lesson, the review counts as one more item to complete.
   - **Explain:** rendered Markdown and Mermaid. Code references link to notebook cells.
   - **Decisions:** one card per decision, each with a "Revisit" button.
@@ -524,6 +565,8 @@ Pages:
   - **Quiz:** one question at a time, with an explanation after each answer and a score at the end.
   - **Options:** the question, a criteria × options matrix (weights and scores), and a card per option with strengths, weaknesses, when it fits and links. In guided mode the recommendation is shown at the top. In open mode there is a "Your decision" panel instead: pick an option and write why (required). After saving, it shows the command `/decide review <id>` with a copy button. Once a verdict exists, it shows the challenges, the agent's opinion and the recommendation next to the developer's choice, plus the ADR link if there is one.
   - **Rebuild:** the exercise prompt, hints revealed one by one, an editor preloaded with `stub.py`, a "Run tests" button, per-test results, and a "Show solution" button that becomes available after 3 attempts.
+  - **Build:** "Ready to start?" first compares the learner's project with what the lesson needs. Then one card per step: why, the file and the place in it, and the code with its notes beside it. Code to type has no copy button; commands do. Each step has a "Done" tick that is remembered.
+  - **Extend:** the prompt and interface, an optional "How would you approach this?" box, hints one by one, and "Check my work" with per-test results. The page says that an answer exists and when it unlocks, with an "I give up, show me" button that asks for confirmation.
 
 Frontend stack: a React + Vite + TypeScript single-page app ([ADR-0005](adr/0005-frontend-react-vite.md)), built into `src/synapto/web/`.
 

@@ -1,0 +1,4 @@
+system: You are a patient guide.
+user: Where do I start?
+assistant: Talk to the professor first.
+user: And after that?

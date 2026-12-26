@@ -10,7 +10,10 @@ A bundle holds only the parts listed in ``lesson.json`` ``parts`` (ADR-0007):
 each listed part's file must exist, and a file of an unlisted part is an error,
 so a forgotten file or a forgotten ``parts`` entry is caught either way. A
 decision lesson (ADR-0008) has the ``options`` part instead of looking back on
-built code, so it has nothing to run.
+built code, so it has nothing to run. A build lesson (ADR-0009) is followed the
+way the learner will: its edits are made in a temp copy of ``start/``, its
+checkpoints run there, and the extension's tests must fail before the solution
+is applied and pass after it.
 
 Static checks always run. With ``execute=True`` (the default, and what the CLI
 does) the validator also checks the project interpreter, runs the notebook top
@@ -27,30 +30,47 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 import textwrap
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypeVar
 
 import nbformat
 from pydantic import BaseModel, ValidationError
 
+from synapto.bundle.build import (
+    SOLUTION_NOTES,
+    StepError,
+    apply_edit,
+    apply_solution,
+    copy_start,
+    files_under,
+    link_requires,
+    run_command,
+    run_env,
+    solution_files,
+)
 from synapto.bundle.models import (
     PARTS,
     RUNNABLE_PARTS,
     CellMeta,
+    CheckpointStep,
+    EditStep,
     Exercise,
+    Extension,
     Lesson,
     Options,
     Part,
     Quiz,
+    Steps,
     source_ref_path,
 )
-from synapto.environment import check_interpreter
+from synapto.environment import REQUIRED_MODULES, check_interpreter
 from synapto.server.kernels import KernelConfig, KernelError, LessonKernel
-from synapto.server.testrunner import run_tests
+from synapto.server.testrunner import TestRun, run_project_tests, run_tests
 
 PART_FILES: dict[Part, str] = {
     "explain": "explanation.md",
@@ -59,7 +79,12 @@ PART_FILES: dict[Part, str] = {
     "notebook": "notebook.ipynb",
     "quiz": "quiz.json",
     "rebuild": "exercises",
+    "build": "steps.json",
+    "extend": "extension",
 }
+FOLDER_PARTS: tuple[Part, ...] = ("rebuild", "extend")
+MAX_LINES_WITHOUT_NOTES = 25
+MAX_STEPS_WITHOUT_CHECKPOINT = 5
 MAX_FIXTURES_BYTES = 5 * 1024 * 1024
 MIN_EXERCISES, MAX_EXERCISES = 1, 3
 SLOW_CELL_SECONDS = 30.0
@@ -184,11 +209,32 @@ def _imports_candidate(tree: ast.Module) -> bool:
     return False
 
 
+def _syntax_error(path: Path, python: Path | None) -> tuple[int | None, str] | None:
+    """The line and message of a Python file's syntax error, or None if it parses.
+
+    ``python`` is the project's interpreter. It may know newer syntax than ours, so it has the last word.
+    """
+    try:
+        ast.parse(path.read_bytes(), filename=path.name)
+        return None
+    except SyntaxError as exc:
+        problem = exc.lineno, exc.msg
+    except ValueError as exc:
+        problem = None, str(exc)
+    if python is not None:
+        parse = "import ast, sys; ast.parse(open(sys.argv[1], 'rb').read())"
+        if subprocess.run([str(python), "-I", "-c", parse, str(path)], capture_output=True).returncode == 0:
+            return None
+    return problem
+
+
 class _Validator:
     def __init__(self, bundle: Path, execute: bool) -> None:
         self.bundle = bundle
         self.execute = execute
         self.report = ValidationReport(bundle)
+        self.project_python: Path | None = None
+        """The project's interpreter, if it may be run and exists."""
 
     def error(self, file: str, location: str | None, message: str) -> None:
         self.report.issues.append(Issue(file, location, message))
@@ -207,6 +253,9 @@ class _Validator:
             self.error("lesson.json", None, "required file is missing")
         lesson = self.load_json("lesson.json", Lesson)
         parts = self.check_parts(lesson)
+        if self.execute and lesson is not None and lesson.environment is not None:
+            python = Path(lesson.environment.python)
+            self.project_python = python if python.is_file() else None
 
         quiz = self.load_json("quiz.json", Quiz) if "quiz" in parts else None
         if "options" in parts:
@@ -216,6 +265,8 @@ class _Validator:
                 self.check_markdown(PART_FILES[part])
         cells = self.load_notebook() if "notebook" in parts else None
         exercises = self.load_exercises() if "rebuild" in parts else []
+        steps = self.load_steps() if "build" in parts else None
+        extension = self.load_extension() if "extend" in parts else None
         self.check_fixtures()
 
         if lesson is not None:
@@ -223,7 +274,12 @@ class _Validator:
             self.check_source_refs(lesson, quiz, cells, exercises)
 
         runnable = any(p in parts for p in RUNNABLE_PARTS)
-        if self.execute and lesson is not None and (not runnable or self.check_environment(lesson)):
+        if lesson is not None and lesson.kind == "build":
+            run = self.execute and self.check_environment(lesson)
+            self.report.executed = run
+            if self.check_requires(lesson, steps) and steps is not None:
+                self.follow_lesson(lesson, steps, extension, run)
+        elif self.execute and lesson is not None and (not runnable or self.check_environment(lesson)):
             self.report.executed = True
             if cells is not None:
                 asyncio.run(self.run_notebook(lesson, cells))
@@ -241,7 +297,7 @@ class _Validator:
         for part, name in PART_FILES.items():
             present = (self.bundle / name).exists()
             if part in parts and not present:
-                kind = "folder" if part == "rebuild" else "file"
+                kind = "folder" if part in FOLDER_PARTS else "file"
                 self.error(name, None, f"required {kind} is missing; lesson.json parts lists {part!r}")
             elif part not in parts and present:
                 self.error(name, None, f"is present, but lesson.json parts doesn't list {part!r}; "
@@ -371,6 +427,56 @@ class _Validator:
                        f"differs from solution.py: {_signature(stub)} vs {_signature(solution)}")
         return exercise if ok else None
 
+    def load_steps(self) -> Steps | None:
+        steps = self.load_json("steps.json", Steps)
+        if steps is None:
+            return None
+        since_checkpoint = 0
+        for i, step in enumerate(steps.steps):
+            if isinstance(step, EditStep):
+                n = len(step.code_lines)
+                if n > MAX_LINES_WITHOUT_NOTES and not step.notes:
+                    self.warn("steps.json", f"steps[{i}].notes", f"step {step.id!r} has {n} lines of code "
+                              "and no notes; explain it piece by piece, or split the step")
+            since_checkpoint = 0 if isinstance(step, CheckpointStep) else since_checkpoint + 1
+            if since_checkpoint == MAX_STEPS_WITHOUT_CHECKPOINT + 1:
+                self.warn("steps.json", f"steps[{i}]", f"more than {MAX_STEPS_WITHOUT_CHECKPOINT} steps "
+                          "without a checkpoint; let the learner run something sooner")
+        if isinstance(steps.steps[-1], EditStep):
+            self.warn("steps.json", f"steps[{len(steps.steps) - 1}]", "no checkpoint runs after this edit, "
+                      "so nothing shows that it works; end with a checkpoint")
+        return steps
+
+    def load_extension(self) -> Extension | None:
+        """Load the extension and check its files statically. None if it can't be run."""
+        root = self.bundle / "extension"
+        if not root.is_dir():
+            return None
+        ok = True
+        for name in ("extension.json", "test_extension.py", f"solution/{SOLUTION_NOTES}"):
+            if not (root / name).is_file():
+                self.error(f"extension/{name}", None, "required file is missing")
+                ok = False
+        extension = self.load_json("extension/extension.json", Extension)
+        python_files = ["test_extension.py", *(f"solution/{p}" for p in solution_files(self.bundle) if p.suffix == ".py")]
+        for name in python_files:
+            if (root / name).is_file() and not self.check_syntax(root / name, f"extension/{name}"):
+                ok = False
+        if extension is not None:
+            listed, present = set(extension.files), {str(p) for p in solution_files(self.bundle)}
+            for name in sorted(listed - present):
+                self.error("extension/extension.json", "files", f"lists {name}, which is not in extension/solution/")
+            for name in sorted(present - listed):
+                self.error(f"extension/solution/{name}", None, "is not listed in extension.json files")
+            ok = ok and listed == present
+        return extension if ok else None
+
+    def check_syntax(self, path: Path, name: str) -> bool:
+        if problem := _syntax_error(path, self.project_python):
+            line, message = problem
+            self.error(name, str(line) if line else None, f"syntax error: {message}")
+        return problem is None
+
     # --- static checks -------------------------------------------------------
 
     def check_markdown(self, name: str) -> None:
@@ -442,6 +548,53 @@ class _Validator:
                        f"{MAX_FIXTURES_BYTES / 1e6:.0f} MB. Largest: {names}. Generate smaller "
                        "samples with code")
 
+    def check_only_lesson_files(self) -> bool:
+        """A build lesson holds nothing but its own files, so a required file can't slip in anywhere."""
+        ok = True
+        for path in files_under(self.bundle):
+            name = str(path)
+            known = (name in ("lesson.json", "explanation.md", "steps.json", "extension/extension.json",
+                              "extension/test_extension.py")
+                     or name.startswith(("start/", "extension/solution/"))
+                     or (name.startswith("diagrams/") and path.suffix in (".svg", ".mmd")))
+            if not known:
+                self.error(name, None, "doesn't belong in a build lesson. Delete it; list files the code needs "
+                           "in lesson.json requires")
+                ok = False
+        return ok
+
+    def check_requires(self, lesson: Lesson, steps: Steps | None) -> bool:
+        """``requires`` paths exist in the project, and nothing in the bundle holds or changes them."""
+        ok = self.check_only_lesson_files()
+
+        def required(path: PurePosixPath | str) -> str | None:
+            return next((r for r in lesson.requires if PurePosixPath(path).is_relative_to(r)
+                         or PurePosixPath(r).is_relative_to(path)), None)
+
+        assert lesson.source is not None  # a build lesson has it
+        for i, rel in enumerate(lesson.requires):
+            if self.execute and not (Path(lesson.source.repo_path) / rel).exists():
+                self.error("lesson.json", f"requires[{i}]", f"{rel} is not in {lesson.source.repo_path}")
+                ok = False
+        for path in sorted(self.bundle.rglob("*")):
+            if path.is_symlink():
+                self.error(path.relative_to(self.bundle).as_posix(), None, "is a link, and publishing would copy "
+                           "what it points at into the bundle. Delete it; list what the code needs in "
+                           "lesson.json requires")
+                ok = False
+        for folder in ("start", "extension/solution"):
+            for path in files_under(self.bundle / folder):
+                if rel := required(path):
+                    self.error(f"{folder}/{path}", None, f"is under {rel}, which lesson.json requires lists: "
+                               "it must never be in a bundle. Delete it")
+                    ok = False
+        for i, step in enumerate(steps.steps if steps else ()):
+            if isinstance(step, EditStep) and (rel := required(step.file)):
+                self.error("steps.json", f"steps[{i}].file", f"step {step.id!r} edits {step.file}, but "
+                           f"lesson.json requires lists {rel}, which the learner already has")
+                ok = False
+        return ok
+
     def check_data_slots(self, lesson: Lesson) -> None:
         for i, slot in enumerate(lesson.data_slots):
             if slot.kind not in ("file", "dir") or slot.default is None:
@@ -484,7 +637,8 @@ class _Validator:
     def check_environment(self, lesson: Lesson) -> bool:
         env = lesson.environment
         assert env is not None  # Lesson requires it with a runnable part
-        report = check_interpreter(env.python)
+        required = ("pytest",) if lesson.kind == "build" else REQUIRED_MODULES
+        report = check_interpreter(env.python, required)
         ok = True
         if report.error:
             self.error("lesson.json", "environment.python", report.error)
@@ -498,11 +652,105 @@ class _Validator:
             self.error("lesson.json", "environment.cwd", f"{env.cwd} is not a directory")
             return False
         for i, entry in enumerate(env.extra_sys_path):
-            if not (cwd / entry).is_dir():
+            # In a build lesson the learner may still have to create it.
+            if lesson.kind != "build" and not (cwd / entry).is_dir():
                 self.error("lesson.json", f"environment.extra_sys_path[{i}]",
                            f"{cwd / entry} is not a directory")
                 ok = False
         return ok
+
+    def follow_lesson(self, lesson: Lesson, steps: Steps, extension: Extension | None, run: bool) -> None:
+        """Do what the learner will do, in a temp copy; without ``run``, only make the edits."""
+        assert lesson.environment is not None and lesson.source is not None
+        environment, project = lesson.environment, Path(lesson.source.repo_path)
+        for path in files_under(self.bundle / "start"):
+            if path.suffix == ".py":
+                self.check_syntax(self.bundle / "start" / path, f"start/{path}")
+        with tempfile.TemporaryDirectory(prefix="synapto-build-", ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp).resolve() / project.name
+            root.mkdir()
+            copy_start(self.bundle, root)
+            if run:
+                link_requires(project, root, lesson.requires)
+            env = run_env(environment.python, root, environment.extra_sys_path, project, lesson.requires)
+
+            for i, step in enumerate(steps.steps):
+                where, name = f"steps[{i}]", f"step {step.id!r}"
+                if isinstance(step, EditStep):
+                    try:
+                        apply_edit(root, step)
+                    except (StepError, OSError, UnicodeDecodeError) as exc:
+                        skipped = len(steps.steps) - i - 1
+                        self.error("steps.json", where, f"{name}: {exc}"
+                                   + (f"\n    ({skipped} later step(s) and the extension were not checked)"
+                                      if skipped else "\n    (the extension was not checked)"))
+                        return
+                elif isinstance(step, CheckpointStep):
+                    if self.check_project_syntax(root, steps.steps[:i], where, name) and run:
+                        self.run_checkpoint(step, where, root, env)
+            if not self.check_project_syntax(root, steps.steps, "steps", "the last step"):
+                return
+            if extension is None:
+                return
+            if run:
+                self.check_extension(extension, "steps", self.run_extension(extension, environment.python, env))
+            try:
+                apply_solution(self.bundle, root)
+            except (StepError, OSError) as exc:
+                self.error("extension/solution", None, f"can't be applied to the project after the steps: {exc}")
+                return
+            if run:
+                self.check_extension(extension, "solution", self.run_extension(extension, environment.python, env))
+
+    def check_project_syntax(self, root: Path, steps: Sequence[Any], where: str, name: str) -> bool:
+        """Whether every Python file edited so far parses, now that the learner is about to run it."""
+        for file in dict.fromkeys(s.file for s in steps if isinstance(s, EditStep) and s.file.endswith(".py")):
+            if problem := _syntax_error(root / file, self.project_python):
+                line, message = problem
+                at = f" line {line}" if line else ""
+                self.error("steps.json", where, f"at {name}, {file}{at} has a syntax error: {message}")
+                return False
+        return True
+
+    def run_checkpoint(self, step: CheckpointStep, where: str, root: Path, env: dict[str, str]) -> None:
+        name = f"checkpoint {step.id!r}"
+        if step.manual is not None:
+            self.warn("steps.json", where, f"{name} was not run: {step.manual}")
+            return
+        result = run_command(step.run, root, env, step.timeout)
+        problems = []
+        if result.exit_code is None:
+            problems.append(f"did not finish within {step.timeout}s")
+        else:
+            if result.exit_code != step.expect.exit_code:
+                problems.append(f"exited with {result.exit_code}, expected {step.expect.exit_code}")
+            problems += [f"its output lacks {text!r}" for text in step.expect.contains if text not in result.output]
+        if problems:
+            self.error("steps.json", where, f"{name} ({step.run}): {'; '.join(problems)}. Output:\n"
+                       + _indent(result.tail or "(none)"))
+
+    def run_extension(self, extension: Extension, python: str, env: dict[str, str]) -> TestRun:
+        return run_project_tests(self.bundle / "extension" / "test_extension.py", python, env, extension.timeout)
+
+    def check_extension(self, extension: Extension, state: Literal["steps", "solution"], run: TestRun) -> None:
+        tests = "extension/test_extension.py"
+        if state == "solution":
+            if run.error:
+                self.error(tests, None, f"could not run against the solution: {run.error}")
+            for result in run.results:
+                if result.status != "passed":
+                    self.error(tests, result.name, f"{result.status} against the solution:\n{_indent(result.message)}")
+        elif run.error:
+            self.error(tests, None, "could not run before the solution is applied, so the learner would see no "
+                       f"per-test results; import new names inside the tests: {run.error}")
+        elif run.passed:
+            self.error(tests, None, "every test passes before the solution is applied, so the tests don't "
+                       "check the extension; assert on behaviour the steps don't give yet")
+        else:
+            for result in run.results:
+                if result.status == "passed":
+                    self.warn(tests, result.name, "passes before the solution is applied, so it doesn't "
+                              "check the extension")
 
     async def run_notebook(self, lesson: Lesson, cells: list[tuple[int, Any, CellMeta]]) -> None:
         kernel = LessonKernel(KernelConfig.for_lesson(lesson, self.bundle))

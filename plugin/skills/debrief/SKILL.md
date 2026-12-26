@@ -1,7 +1,7 @@
 ---
 name: debrief
-description: Turn what was just built into an interactive lesson and publish it to the local Synapto hub.
-argument-hint: "[only <part>,...] [since <commit> | <path>...]"
+description: Turn what was just built into an interactive lesson, or make a lesson in which you write the code yourself, and publish it to the local Synapto hub.
+argument-hint: "[only <part>,...] [since <commit> | <path>...] | build <what to teach>"
 disable-model-invocation: true
 ---
 
@@ -12,6 +12,8 @@ Write a **lesson** about the code built in this session, so the developer — th
 Arguments: `$ARGUMENTS`
 
 Before step 1, run `synapto --help`. If the command is missing, tell the developer to install it (`uv tool install synapto-hub`) and stop.
+
+If the arguments start with `build`, the developer wants to write the code themselves. Read [build-format.md](build-format.md) in full and follow it instead of the steps below; the rest of the arguments is what to teach.
 
 ## 1. Scope
 

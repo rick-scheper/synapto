@@ -67,3 +67,17 @@ def partial_bundle(bundle: Path) -> Path:
     (bundle / "notebook.ipynb").unlink()
     shutil.rmtree(bundle / "exercises")
     return bundle
+
+
+@pytest.fixture
+def build_bundle(tmp_path: Path, project_python: Path) -> Path:
+    """The example build lesson (ADR-0009), pointed at a learner's project that is ready for it."""
+    project = shutil.copytree(EXAMPLE / "build" / "bundle" / "start", tmp_path / "learner")
+    shutil.copytree(EXAMPLE / "build" / "requires", project, dirs_exist_ok=True)
+    bundle = shutil.copytree(EXAMPLE / "build" / "bundle", tmp_path / "build")
+    lesson_json = bundle / "lesson.json"
+    lesson = json.loads(lesson_json.read_text())
+    lesson["source"]["repo_path"] = str(project)
+    lesson["environment"].update(python=str(project_python), cwd=str(project))
+    lesson_json.write_text(json.dumps(lesson, indent=1))
+    return bundle

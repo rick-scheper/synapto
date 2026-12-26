@@ -5,7 +5,7 @@ import { ArrowRight } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, completable, useLoad, type LessonSummary } from "../api";
 import { Badge, ProgressRing, Status } from "../components/ui";
-import { difficultyLabel, formatDate, plural, repoName, shortCommit } from "../format";
+import { capitalise, difficultyLabel, formatDate, plural, repoName, shortCommit } from "../format";
 
 const MAX_CHIPS = 6;
 const MAX_CARD_CONCEPTS = 4;
@@ -82,11 +82,16 @@ export function Library() {
             <span className="grow" />
             <span className="caption muted">{plural(group.length, "lesson")}</span>
           </div>
-          <div className="card-grid">
-            {group.map((lesson) => (
-              <LessonCard key={lesson.id} lesson={lesson} />
-            ))}
-          </div>
+          {bySeries(group).map(([title, lessons]) => (
+            <div key={title ?? ""} className="stack-4">
+              {title && <h3 className="h-card series-title">{title}</h3>}
+              <div className="card-grid">
+                {lessons.map((lesson) => (
+                  <LessonCard key={lesson.id} lesson={lesson} />
+                ))}
+              </div>
+            </div>
+          ))}
         </section>
       ))}
     </main>
@@ -109,7 +114,7 @@ function LessonCard({ lesson }: { lesson: LessonSummary }) {
       <div className="sy-lesson-top">
         <div>
           <div className="sy-overline">
-            {formatDate(lesson.created_at)} · {difficultyLabel(lesson.difficulty)}
+            {lesson.series ? `Lesson ${lesson.series.number}` : formatDate(lesson.created_at)} · {difficultyLabel(lesson.difficulty)}
           </div>
           <h3 className="sy-h3 sy-lesson-title">{lesson.title}</h3>
         </div>
@@ -124,6 +129,7 @@ function LessonCard({ lesson }: { lesson: LessonSummary }) {
         ))}
         {extra > 0 && <Badge>+{extra}</Badge>}
         {lesson.kind === "decision" && <Badge>{lesson.mode === "open" ? "Open decision" : "Decision"}</Badge>}
+        {lesson.kind === "build" && <Badge>Build</Badge>}
         {lesson.staleness.stale && <Badge tone="warning">Stale</Badge>}
       </div>
       {foot && <div className="sy-lesson-repo">{foot}</div>}
@@ -132,9 +138,12 @@ function LessonCard({ lesson }: { lesson: LessonSummary }) {
 }
 
 function ContinueBanner({ lesson }: { lesson: LessonSummary }) {
-  const { quiz, exercises, review } = lesson.progress;
+  const { quiz, exercises, review, build } = lesson.progress;
   const quizOpen = quiz.answered < quiz.total;
+  const next = quizOpen ? "quiz" : build ? (build.steps < build.total ? "build" : "extend") : undefined;
   const counts = [
+    build && `${build.steps} of ${build.total} steps done`,
+    build && (build.extended ? "Extension passed" : "Extension to do"),
     quiz.total > 0 && `${quiz.answered} of ${quiz.total} answered`,
     exercises.total > 0 && `Rebuild ${exercises.passed} of ${exercises.total} passed`,
     review.total > 0 && (review.reviewed ? "Reviewed" : "Review pending"),
@@ -148,11 +157,11 @@ function ContinueBanner({ lesson }: { lesson: LessonSummary }) {
         <div className="overline">Continue where you left off</div>
         <div className="h-card">{lesson.title}</div>
         <div className="muted small">
-          {quizOpen && "Next: Quiz · "}
+          {next && `Next: ${capitalise(next)} · `}
           {counts}
         </div>
       </div>
-      <Link to={`/lessons/${lesson.id}${quizOpen ? "/quiz" : ""}`} className="sy-btn sy-btn-primary">
+      <Link to={`/lessons/${lesson.id}${next ? `/${next}` : ""}`} className="sy-btn sy-btn-primary">
         Continue lesson <ArrowRight size={14} strokeWidth={2} aria-hidden />
       </Link>
     </section>
@@ -168,8 +177,8 @@ function EmptyLibrary() {
       <h1 className="h2">No lessons yet</h1>
       <p className="muted">
         After the agent builds something, run <code className="md-code">/debrief</code> in Claude Code. Facing a
-        choice before building, such as which database to use? Run <code className="md-code">/decide</code>. The
-        lesson shows up here once it's published.
+        choice before building, such as which database to use? Run <code className="md-code">/decide</code>. Want
+        to write the code yourself? Run <code className="md-code">/debrief build</code>. The lesson shows up here once it's published.
       </p>
     </main>
   );
@@ -180,6 +189,18 @@ function continueWith(lessons: LessonSummary[]): LessonSummary | undefined {
   return lessons
     .filter((l) => l.opened_at && completable(l.progress) && l.progress.value < 1)
     .sort((a, b) => b.opened_at!.localeCompare(a.opened_at!))[0];
+}
+
+/** A repo's courses, each in lesson order, then its other lessons (title null) as they came. */
+function bySeries(lessons: LessonSummary[]): [string | null, LessonSummary[]][] {
+  const courses = new Map<string, LessonSummary[]>();
+  for (const l of lessons) if (l.series) courses.set(l.series.id, [...(courses.get(l.series.id) ?? []), l]);
+  const groups: [string | null, LessonSummary[]][] = [...courses.values()].map((course) => [
+    course[0].series!.title,
+    course.sort((a, b) => a.series!.number - b.series!.number),
+  ]);
+  const others = lessons.filter((l) => !l.series);
+  return others.length ? [...groups, [null, others]] : groups;
 }
 
 /** Lessons by repo; those without one ("Not yet built", key null) come last. */

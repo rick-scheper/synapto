@@ -54,6 +54,7 @@ def test_list_lessons(client: TestClient, store: LessonStore) -> None:
         "quiz": {"answered": 0, "correct": 0, "total": n_questions},
         "exercises": {"passed": 0, "total": 2},
         "review": {"reviewed": 0, "total": 0},
+        "build": None,
     }
     assert lesson["opened_at"] is None
 

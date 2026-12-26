@@ -25,13 +25,23 @@ def main() -> None:
 @app.command()
 def validate(
     bundle: Annotated[Path, typer.Argument(help="The lesson bundle folder to check.")],
+    emit: Annotated[
+        Path | None,
+        typer.Option(help="Build lessons: if valid, write the project as it is at the end (start/, the steps "
+                          "and the solution) to this new or empty folder. It's the next lesson's start/."),
+    ] = None,
 ) -> None:
-    """Check a lesson bundle: schemas, references, notebook execution and exercise tests.
+    """Check a lesson bundle: schemas, references, notebook, exercise tests and build steps.
 
     Prints one issue per line as file:location: message. Exit code 0 means valid.
     """
+    if emit is not None and emit.exists() and (not emit.is_dir() or any(emit.iterdir())):
+        typer.echo(f"error: --emit {emit} already exists and isn't an empty folder", err=True)
+        raise typer.Exit(2)
     if not _check(bundle):
         raise typer.Exit(1)
+    if emit is not None:
+        _emit(bundle, emit)
 
 
 @app.command()
@@ -168,6 +178,18 @@ def lesson_url(lesson_id: str) -> str:
     return f"http://127.0.0.1:{DEFAULT_PORT}/lessons/{lesson_id}"
 
 
+def _emit(bundle: Path, target: Path) -> None:
+    from synapto.bundle.build import write_end_state
+    from synapto.bundle.models import EditStep, Steps
+
+    if Lesson.model_validate_json((bundle / "lesson.json").read_bytes()).kind != "build":
+        typer.echo("error: --emit needs a build lesson; other lessons have no end state", err=True)
+        raise typer.Exit(2)
+    steps = Steps.model_validate_json((bundle / "steps.json").read_bytes()).steps
+    write_end_state(bundle, [s for s in steps if isinstance(s, EditStep)], target)
+    typer.echo(f"End state written to {target}")
+
+
 def _check(bundle: Path) -> bool:
     """Validate ``bundle`` and print the report. True if it's valid."""
     report = validate_bundle(bundle)
@@ -181,7 +203,7 @@ def _check(bundle: Path) -> bool:
         typer.echo(f"{gap}{bundle}: valid" + (f" ({warnings})" if n_warnings else ""))
         return True
     if not report.executed:
-        typer.echo("\nThe notebook and exercise tests were not run: lesson.json or its "
+        typer.echo("\nThe notebook, tests and checkpoints were not run: lesson.json or its "
                    "environment has errors. Fix those first.")
     typer.echo(f"\n{bundle}: {n_errors} error{'s' * (n_errors != 1)}, {warnings}")
     return False
@@ -197,7 +219,10 @@ def doctor(
         ),
     ] = None,
 ) -> None:
-    """Check that the project interpreter can run lessons (ipykernel) and exercises (pytest)."""
+    """Check that the project interpreter can run lessons (ipykernel) and exercises (pytest).
+
+    Build lessons need only pytest.
+    """
     if python is None:
         python = find_project_python()
         if python is None:

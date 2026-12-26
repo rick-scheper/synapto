@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "kind": "build",
+  "id": "2026-12-26-chat-history",
+  "title": "Keep a conversation in memory",
+  "summary": "You write a chat history that knows how many tokens it holds, and then make it fit in a context window.",
+  "created_at": "2026-12-26T14:00:00+01:00",
+  "difficulty": "beginner",
+  "concepts": ["context window", "tokens"],
+  "prerequisites": ["python classes"],
+  "parts": ["explain", "build", "extend"],
+  "series": {"id": "context-basics", "title": "Context basics", "number": 2},
+  "requires": ["data/transcript.txt"],
+  "source": {"repo_path": "/home/me/code/chatbuf", "files": []},
+  "environment": {
+    "python": "/home/me/code/chatbuf/.venv/bin/python",
+    "python_version": "3.12.4",
+    "cwd": "/home/me/code/chatbuf",
+    "extra_sys_path": ["src"]
+  }
+}

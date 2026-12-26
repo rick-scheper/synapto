@@ -7,9 +7,11 @@ import {
   BookOpen,
   CircleHelp,
   Hammer,
+  Keyboard,
   ListChecks,
   NotebookPen,
   Plane,
+  Puzzle,
   Scale,
   Trash2,
   type LucideIcon,
@@ -20,8 +22,10 @@ import { api, completable, PARTS, useLoad, type Decisions, type LessonDetail, ty
 import { HasNotebook } from "../components/Markdown";
 import { Button, ProgressRing, Status } from "../components/ui";
 import { difficultyLabel, formatDate, plural, repoName, shortCommit } from "../format";
+import { BuildTab } from "./Build";
 import { DecisionsTab } from "./Decisions";
 import { ExplainTab } from "./Explain";
+import { ExtendTab } from "./Extend";
 import { NotebookTab } from "./Notebook";
 import { OptionsTab } from "./Options";
 import { QuizTab } from "./Quiz";
@@ -31,6 +35,8 @@ const PART: Record<Part, { label: string; code: string; icon: LucideIcon }> = {
   explain: { label: "Explain", code: "EXPL", icon: BookOpen },
   decisions: { label: "Decisions", code: "DCSN", icon: ListChecks },
   options: { label: "Options", code: "OPTS", icon: Scale },
+  build: { label: "Build", code: "BILD", icon: Keyboard },
+  extend: { label: "Extend", code: "XTND", icon: Puzzle },
   notebook: { label: "Notebook", code: "NTBK", icon: NotebookPen },
   quiz: { label: "Quiz", code: "QUIZ", icon: CircleHelp },
   rebuild: { label: "Rebuild", code: "RBLD", icon: Hammer },
@@ -74,6 +80,8 @@ export function LessonPage() {
           {tab === "explain" && <ExplainTab lessonId={id} />}
           {tab === "decisions" && <DecisionsTab lesson={lesson} decisions={decisions} />}
           {tab === "options" && <OptionsTab lesson={lesson} onProgress={detail.reload} />}
+          {tab === "build" && <BuildTab lessonId={id} onProgress={detail.reload} />}
+          {tab === "extend" && <ExtendTab lessonId={id} onProgress={detail.reload} />}
           {tab === "notebook" && <NotebookTab lesson={lesson} />}
           {tab === "quiz" && <QuizTab lessonId={id} answers={detail.data.answers} onAnswered={detail.reload} />}
           {tab === "rebuild" && <RebuildTab lessonId={id} onProgress={detail.reload} />}
@@ -130,7 +138,11 @@ function FlightPlan({ route }: { route: RouteProps }) {
     return () => io.disconnect();
   }, []);
 
-  const kind = lesson.kind === "decision" ? `${lesson.mode === "open" ? "Open" : "Guided"} decision` : "Lesson";
+  const kind = lesson.series
+    ? `${lesson.series.title} · Lesson ${lesson.series.number}`
+    : { decision: `${lesson.mode === "open" ? "Open" : "Guided"} decision`, build: "Build lesson", debrief: "Lesson" }[
+        lesson.kind
+      ];
   return (
     <>
       <header ref={header} className="flight-plan">
@@ -184,6 +196,10 @@ function partStatus(part: Part, { progress }: LessonDetail, decisions: Decisions
     case "options":
       if (progress.review.total === 0) return { lamp: "off", reading: "Compare" };
       return progress.review.reviewed ? { lamp: "done", reading: "Reviewed" } : { lamp: "off", reading: "Your call" };
+    case "build":
+      return fraction(progress.build?.steps ?? 0, progress.build?.total ?? 0);
+    case "extend":
+      return progress.build?.extended ? { lamp: "done", reading: "Passed" } : { lamp: "off", reading: "Your turn" };
     case "decisions":
       return { lamp: "off", reading: decisions ? plural(decisions.decisions.length, "card") : "…" };
     case "notebook":
@@ -229,7 +245,9 @@ function PartRoute({ parts, current, detail, decisions, go, mini = false }: Rout
 
 /** A fixed row of lights; unlit ones stay visible but dim, so a lit one stands out. */
 function StatusLights({ detail: { lesson, staleness, progress } }: { detail: LessonDetail }) {
-  const lights: { label: string; tone: "off" | "info" | "warning" | "danger" | "success"; title: string }[] = [
+  const lights: { label: string; tone: "off" | "info" | "warning" | "danger" | "success"; title: string }[] = [];
+  // In a build lesson the learner is meant to change the code, so there's nothing to compare it with.
+  if (lesson.kind !== "build") lights.push(
     {
       label: "Stale",
       tone: staleness.stale && !staleness.repo_missing ? "warning" : "off",
@@ -245,7 +263,7 @@ function StatusLights({ detail: { lesson, staleness, progress } }: { detail: Les
       tone: lesson.source?.includes_uncommitted ? "info" : "off",
       title: lesson.source?.includes_uncommitted ? "Made from uncommitted changes" : "Made from commits only",
     },
-  ];
+  );
   if (completable(progress)) {
     lights.push({
       label: "Complete",
@@ -272,7 +290,7 @@ function SourceLine({ detail: { lesson } }: { detail: LessonDetail }) {
     ["branch", s.branch],
     ["base", shortCommit(s.base_commit)],
     ["head", shortCommit(s.head_commit)],
-    ["files", String(s.files.length)],
+    ["files", s.files.length ? String(s.files.length) : null],
     ["python", lesson.environment?.python_version ?? null],
   ];
   return (

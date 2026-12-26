@@ -1,0 +1,12 @@
+{
+  "title": "Make the conversation fit",
+  "prompt": "Your history knows its size, but nothing stops it from growing past the context window. Write a method that returns only the messages that fit in a given number of tokens.\n\nSomething has to go when the conversation is too long. **Which messages can the model do without, and which must it always see?** Work that out before you start typing.",
+  "interface": "`History.fit(budget: int) -> list[Message]`\n\n- The returned messages together have at most `budget` tokens.\n- They are in their original order.\n- A `system` message at the start is always in the result.\n- The most recent messages are kept, without gaps between them.\n- If even the system message is larger than `budget`, it raises `ValueError`.\n- `history.messages` itself doesn't change.",
+  "files": ["src/chatbuf/history.py"],
+  "difficulty": "medium",
+  "hints": [
+    "Think of a conversation you had last week. Which part would you need to read again to answer the next question?",
+    "It's easier to decide what to keep than what to throw away. From which end would you start collecting?",
+    "Set the system message aside and subtract its tokens from the budget. Then walk through the other messages from newest to oldest, and stop at the first one that doesn't fit."
+  ]
+}

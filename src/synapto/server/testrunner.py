@@ -7,6 +7,10 @@ project venv needs nothing beyond pytest itself.
 
 ``synapto validate`` uses this to check that tests pass on ``solution.py`` and
 fail on ``stub.py``; the server uses it to grade the learner's code.
+
+A build lesson's extension (ADR-0009) is graded the same way, except that its
+tests import a whole project instead of ``candidate.py``: the learner's real one
+in the hub, a temp copy in ``synapto validate``.
 """
 
 from __future__ import annotations
@@ -102,16 +106,34 @@ def run_tests(
     env["PYTHONPATH"] = os.pathsep.join(str((cwd / p).resolve()) for p in extra_sys_path)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
+    return _pytest(test_file, python, env, timeout, candidate=code)
+
+
+def run_project_tests(test_file: Path, python: str | os.PathLike[str], env: dict[str, str],
+                      timeout: float = TEST_TIMEOUT) -> TestRun:
+    """Run ``test_file`` against the project of ``env`` (from ``bundle.build.run_env``).
+
+    The project root goes on ``PYTHONPATH`` too, so projects without a ``src/`` folder can be tested.
+    """
+    path = [p for p in (env.get("PYTHONPATH"), env["SYNAPTO_PROJECT"]) if p]
+    env = {**env, "PYTHONPATH": os.pathsep.join(path)}
+    return _pytest(test_file, interpreter_path(python), env, timeout)
+
+
+def _pytest(test_file: Path, python: Path, env: dict[str, str], timeout: float,
+            candidate: str | None = None) -> TestRun:
+    """Run a copy of ``test_file`` in a fresh temp dir, next to ``candidate.py`` if there is one."""
     with tempfile.TemporaryDirectory(prefix="synapto-test-") as tmp:
         root = Path(tmp)
-        (root / "candidate.py").write_text(code, encoding="utf-8")
-        shutil.copyfile(test_file, root / "test_exercise.py")
+        if candidate is not None:
+            (root / "candidate.py").write_text(candidate, encoding="utf-8")
+        shutil.copyfile(test_file, root / test_file.name)
         # An empty config file pins pytest's rootdir here, so no outer config applies.
         (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
         try:
             proc = subprocess.run(
                 [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                 "--junitxml=report.xml", "test_exercise.py"],
+                 "--junitxml=report.xml", test_file.name],
                 cwd=root, env=env, capture_output=True, text=True, timeout=timeout,
             )
         except subprocess.TimeoutExpired:

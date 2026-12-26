@@ -6,15 +6,22 @@ import { useCallback, useEffect, useState } from "react";
 export type Difficulty = "beginner" | "intermediate" | "advanced";
 
 /** The parts a lesson can have, in the order the hub shows them. */
-export const PARTS = ["explain", "decisions", "options", "notebook", "quiz", "rebuild"] as const;
+export const PARTS = ["explain", "decisions", "options", "build", "extend", "notebook", "quiz", "rebuild"] as const;
 export type Part = (typeof PARTS)[number];
 
-export type LessonKind = "debrief" | "decision";
+export type LessonKind = "debrief" | "decision" | "build";
 export type DecisionMode = "guided" | "open";
+
+/** The course a build lesson belongs to. */
+export interface Series {
+  id: string;
+  title: string;
+  number: number;
+}
 
 export interface Lesson {
   id: string;
-  /** `decision`: a choice taught before the code exists (ADR-0008). */
+  /** `decision`: a choice taught before the code exists (ADR-0008); `build`: the learner writes the code (ADR-0009). */
   kind: LessonKind;
   title: string;
   summary: string;
@@ -25,6 +32,7 @@ export interface Lesson {
   /** A decision lesson's question and mode; null in a debrief lesson. */
   question: string | null;
   mode: DecisionMode | null;
+  series: Series | null;
   /** Null for a decision lesson made without a repo. */
   source: {
     repo_path: string;
@@ -71,10 +79,13 @@ export interface Progress {
   exercises: { passed: number; total: number };
   /** total is 1 for an open decision lesson, which completes once its choice is reviewed. */
   review: { reviewed: number; total: number };
+  /** Ticked steps and the extension of a build lesson; null in other lessons. */
+  build: { steps: number; total: number; extended: boolean } | null;
 }
 
-/** Whether the lesson has anything to complete: quiz questions, exercises or a review. */
-export const completable = (p: Progress) => p.quiz.total + p.exercises.total + p.review.total > 0;
+/** Whether the lesson has anything to complete: quiz questions, exercises, a review or build steps. */
+export const completable = (p: Progress) =>
+  p.build !== null || p.quiz.total + p.exercises.total + p.review.total > 0;
 
 export interface Staleness {
   stale: boolean;
@@ -86,6 +97,7 @@ export interface LessonSummary {
   id: string;
   kind: LessonKind;
   mode: DecisionMode | null;
+  series: Series | null;
   title: string;
   summary: string;
   created_at: string;
@@ -245,6 +257,81 @@ export interface RunResult extends ExerciseRun {
   error: string | null;
 }
 
+export interface Expect {
+  /** What the learner should look for in the output. */
+  shows: string;
+  exit_code: number;
+  contains: string[];
+}
+
+interface StepBase {
+  id: string;
+  title: string;
+  /** Markdown: what the step is for. */
+  why: string;
+}
+
+export interface EditStep extends StepBase {
+  kind: "edit";
+  file: string;
+  action: "create" | "insert_after" | "replace" | "append";
+  /** The whole line(s) to insert below or to replace. */
+  anchor: string | null;
+  code: string;
+  /** `lines` is "3" or "3-5", counted within `code`. */
+  notes: { lines: string; text: string }[];
+}
+
+export interface RunStep extends StepBase {
+  kind: "command" | "checkpoint";
+  run: string;
+  expect: Expect | null;
+}
+
+export type Step = EditStep | RunStep;
+
+export interface BuildState {
+  steps: Step[];
+  /** Ids of the ticked steps. */
+  done: string[];
+  /** Why the project isn't ready for the first step; empty once a step is ticked. */
+  problems: { path: string; problem: string }[];
+  has_start: boolean;
+  /** The earlier lesson whose locked answer the reference files give away. */
+  start_spoils: string | null;
+}
+
+export interface ProjectFile {
+  path: string;
+  content: string;
+}
+
+export interface ExtensionState {
+  title: string;
+  prompt: string;
+  interface: string;
+  files: string[];
+  difficulty: "easy" | "medium" | "hard";
+  /** The hints shown so far. */
+  hints: string[];
+  n_hints: number;
+  approach: string;
+  checks: ExerciseRun[];
+  passed: boolean;
+  gave_up: boolean;
+  unlock_after: number;
+  /** Null while it's locked; the server doesn't send it before. */
+  answer: { explanation: string; files: ProjectFile[] } | null;
+}
+
+export interface CheckResult {
+  tests: TestCase[];
+  /** Why there are no per-test results. */
+  error: string | null;
+  passed: boolean;
+  state: ExtensionState;
+}
+
 // nbformat 4 (ADR-0002). Multi-line strings may be stored as arrays of lines.
 type MultiLine = string | string[];
 export type MimeBundle = Record<string, MultiLine | object>;
@@ -371,6 +458,18 @@ export const api = {
     request<Draft>(lessonPath(id, `/exercises/${encodeURIComponent(exerciseId)}/draft`), send("PUT", { code })),
   runTests: (id: string, exerciseId: string, code: string) =>
     request<RunResult>(lessonPath(id, `/exercises/${encodeURIComponent(exerciseId)}/run`), send("POST", { code })),
+  build: (id: string) => request<BuildState>(lessonPath(id, "/build")),
+  tickStep: (id: string, stepId: string, done: boolean) =>
+    request<BuildState>(lessonPath(id, `/build/steps/${encodeURIComponent(stepId)}`), send("PUT", { done })),
+  /** `spoil` accepts seeing an earlier lesson's answer. */
+  startFiles: (id: string, spoil: boolean) =>
+    request<{ files: ProjectFile[] }>(lessonPath(id, `/build/start?spoil=${spoil}`)),
+  extension: (id: string) => request<ExtensionState>(lessonPath(id, "/extension")),
+  saveApproach: (id: string, text: string) =>
+    request<void>(lessonPath(id, "/extension/approach"), send("PUT", { text }), "text"),
+  showHint: (id: string) => request<ExtensionState>(lessonPath(id, "/extension/hint"), send("POST")),
+  checkWork: (id: string) => request<CheckResult>(lessonPath(id, "/extension/check"), send("POST")),
+  giveUp: (id: string) => request<ExtensionState>(lessonPath(id, "/extension/give-up"), send("POST")),
 };
 
 export interface Loaded<T> {

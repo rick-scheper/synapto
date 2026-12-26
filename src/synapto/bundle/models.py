@@ -50,14 +50,19 @@ def _source_ref(value: str) -> str:
     return value
 
 
-PARTS = ("explain", "decisions", "options", "notebook", "quiz", "rebuild")
+PARTS = ("explain", "decisions", "options", "build", "extend", "notebook", "quiz", "rebuild")
 """The parts a lesson can have, in the order the hub shows them."""
-Part = Literal["explain", "decisions", "options", "notebook", "quiz", "rebuild"]
+Part = Literal["explain", "decisions", "options", "build", "extend", "notebook", "quiz", "rebuild"]
 DEBRIEF_PARTS: tuple[Part, ...] = ("explain", "decisions", "notebook", "quiz", "rebuild")
 """The parts a debrief lesson can have, and its default."""
 DECISION_PARTS: tuple[Part, ...] = ("explain", "options", "quiz")
 """The parts a decision lesson can have (ADR-0008), and its default."""
-RUNNABLE_PARTS: tuple[Part, ...] = ("notebook", "rebuild")
+BUILD_PARTS: tuple[Part, ...] = ("explain", "build", "extend")
+"""The parts of a build lesson (ADR-0009); it always has all of them."""
+KIND_PARTS: dict[str, tuple[Part, ...]] = {
+    "debrief": DEBRIEF_PARTS, "decision": DECISION_PARTS, "build": BUILD_PARTS,
+}
+RUNNABLE_PARTS: tuple[Part, ...] = ("notebook", "rebuild", "build", "extend")
 """The parts whose code runs in the project interpreter."""
 
 NonEmptyStr = Annotated[str, AfterValidator(_non_empty)]
@@ -141,10 +146,20 @@ class DataSlot(_Model):
         return self
 
 
+class Series(_Model):
+    """The course a build lesson belongs to."""
+
+    id: Slug
+    title: NonEmptyStr
+    number: Annotated[int, Field(ge=1)]
+    """The lesson's place in the course, from 1."""
+
+
 class Lesson(_Model):
     schema_version: Literal[1]
-    kind: Literal["debrief", "decision"] = "debrief"
-    """``debrief`` looks back on built code; ``decision`` teaches a choice before it's built (ADR-0008)."""
+    kind: Literal["debrief", "decision", "build"] = "debrief"
+    """``debrief`` looks back on built code; ``decision`` teaches a choice before it's built
+    (ADR-0008); in a ``build`` lesson the learner writes the code (ADR-0009)."""
     id: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*$")]
     title: NonEmptyStr
     summary: NonEmptyStr
@@ -156,6 +171,10 @@ class Lesson(_Model):
     """A decision lesson's question, in the developer's words."""
     mode: Literal["guided", "open"] | None = None
     """A decision lesson's mode: lead to the recommendation, or let the developer decide."""
+    series: Series | None = None
+    """The course a build lesson belongs to."""
+    requires: list[RelativePath] = []
+    """Project-relative paths a build lesson's code needs but the bundle must not contain."""
     source: Source | None = None
     """Required in a debrief lesson; a decision lesson may have no repo yet."""
     environment: Environment | None = None
@@ -171,8 +190,7 @@ class Lesson(_Model):
     @classmethod
     def _default_parts(cls, data: object) -> object:
         if isinstance(data, dict) and "parts" not in data:
-            parts = DECISION_PARTS if data.get("kind") == "decision" else DEBRIEF_PARTS
-            data = {**data, "parts": list(parts)}
+            data = {**data, "parts": list(KIND_PARTS.get(str(data.get("kind")), DEBRIEF_PARTS))}
         return data
 
     @model_validator(mode="after")
@@ -181,7 +199,7 @@ class Lesson(_Model):
             raise ValueError(f"data_slots has duplicate names: {', '.join(dupes)}")
         if dupes := _duplicates(list(self.parts)):
             raise ValueError(f"parts lists these more than once: {', '.join(dupes)}")
-        allowed = DECISION_PARTS if self.kind == "decision" else DEBRIEF_PARTS
+        allowed = KIND_PARTS[self.kind]
         if wrong := [p for p in self.parts if p not in allowed]:
             raise ValueError(f"a {self.kind} lesson can't have the part(s) {', '.join(wrong)}; "
                              f"its parts are {', '.join(allowed)}")
@@ -195,6 +213,12 @@ class Lesson(_Model):
             if self.question is not None or self.mode is not None:
                 raise ValueError("question and mode belong to decision lessons; remove them, "
                                  "or set kind to 'decision'")
+        if self.kind == "build":
+            self._check_build()
+        elif self.series is not None or self.requires:
+            raise ValueError("series and requires belong to build lessons; remove them, "
+                             "or set kind to 'build'")
+        if self.kind == "debrief":
             if self.source is None:
                 raise ValueError("a debrief lesson needs source")
             if not self.source.files:
@@ -202,6 +226,23 @@ class Lesson(_Model):
         if self.environment is None and any(p in self.parts for p in RUNNABLE_PARTS):
             raise ValueError("environment is required when parts has notebook or rebuild")
         return self
+
+    def _check_build(self) -> None:
+        if missing := [p for p in BUILD_PARTS if p not in self.parts]:
+            raise ValueError(f"a build lesson needs the part(s) {', '.join(missing)}")
+        if self.source is None or self.environment is None:
+            raise ValueError("a build lesson needs source and environment")
+        if self.source.files:
+            raise ValueError("source.files must be [] in a build lesson; the learner writes the files")
+        if self.environment.cwd != self.source.repo_path:
+            raise ValueError("environment.cwd must equal source.repo_path in a build lesson: "
+                             "every path in it is relative to the project root")
+        if self.data_slots:
+            raise ValueError("data_slots feed a notebook; a build lesson has none")
+        paths = [PurePosixPath(p) for p in self.requires]
+        for i, path in enumerate(paths):
+            if any(path.is_relative_to(other) for j, other in enumerate(paths) if i != j):
+                raise ValueError(f"requires lists {path} twice, or also lists a folder that holds it")
 
 
 # --- options.json (decision lessons) ------------------------------------------
@@ -275,6 +316,130 @@ class Verdict(_Model):
     """The option the developer settled on in the review; may differ from their recorded choice."""
     challenges: Annotated[list[Challenge], Field(min_length=1)]
     opinion: NonEmptyStr
+
+
+# --- steps.json (build lessons) -------------------------------------------------
+
+_LINES = re.compile(r"^(\d+)(?:-(\d+))?$")
+
+
+class Note(_Model):
+    """Explains some lines of a step's code."""
+
+    lines: Annotated[str, Field(pattern=_LINES.pattern)]
+    """``"3"`` or ``"3-5"``, counted from 1 within the step's ``code``."""
+    text: NonEmptyStr
+
+
+class Expect(_Model):
+    """What the learner should see after running a command."""
+
+    shows: NonEmptyStr
+    """For the learner: what to look for in the output."""
+    exit_code: int = 0
+    contains: list[NonEmptyStr] = []
+    """Strings that must all be in the output (stdout and stderr together)."""
+
+
+class _Step(_Model):
+    id: Slug
+    title: NonEmptyStr
+    why: NonEmptyStr
+    """Markdown: what this step is for, read before the code."""
+
+
+class EditStep(_Step):
+    """Code the learner types into a file of their project."""
+
+    kind: Literal["edit"]
+    file: RelativePath
+    action: Literal["create", "insert_after", "replace", "append"]
+    anchor: NonEmptyStr | None = None
+    """The whole line(s) that ``insert_after`` goes below or ``replace`` replaces."""
+    code: str
+    """Empty only to ``create`` an empty file, such as ``__init__.py``."""
+    notes: list[Note] = []
+
+    @property
+    def code_lines(self) -> list[str]:
+        return self.code.rstrip().split("\n") if self.code.strip() else []
+
+    @model_validator(mode="after")
+    def _consistent(self) -> EditStep:
+        needs_anchor = self.action in ("insert_after", "replace")
+        if needs_anchor and self.anchor is None:
+            raise ValueError(f"action {self.action!r} needs an anchor: the whole line(s) it applies to")
+        if not needs_anchor and self.anchor is not None:
+            raise ValueError(f"action {self.action!r} takes no anchor")
+        if self.action != "create" and not self.code_lines:
+            raise ValueError("code must not be empty; only create can make an empty file")
+        total = len(self.code_lines)
+        for note in self.notes:
+            match = _LINES.match(note.lines)
+            assert match is not None  # the field's pattern
+            start, end = int(match[1]), int(match[2] or match[1])
+            if not 1 <= start <= end <= total:
+                raise ValueError(f"note lines {note.lines!r} are outside the code, which has {total} line(s)")
+        return self
+
+
+class CommandStep(_Step):
+    """A command that prepares the learner's project, such as ``uv add``. Validation doesn't run it."""
+
+    kind: Literal["command"]
+    run: NonEmptyStr
+    expect: Expect | None = None
+
+
+class CheckpointStep(_Step):
+    """A command that shows the code so far works. Validation runs it."""
+
+    kind: Literal["checkpoint"]
+    run: NonEmptyStr
+    expect: Expect
+    timeout: Annotated[int, Field(ge=1, le=600)] = 60
+    manual: NonEmptyStr | None = None
+    """Why validation can't run it, e.g. it makes a paid API call."""
+
+    @model_validator(mode="after")
+    def _checkable(self) -> CheckpointStep:
+        if self.manual is None and not self.expect.contains:
+            raise ValueError("expect.contains must name at least one string from the output, "
+                             "so validation can tell that the checkpoint works")
+        return self
+
+
+Step = Annotated[EditStep | CommandStep | CheckpointStep, Field(discriminator="kind")]
+
+
+class Steps(_Model):
+    steps: Annotated[list[Step], Field(min_length=2)]
+
+    @model_validator(mode="after")
+    def _complete(self) -> Steps:
+        if dupes := _duplicates([s.id for s in self.steps]):
+            raise ValueError(f"duplicate step ids: {', '.join(dupes)}")
+        for kind in ("edit", "checkpoint"):
+            if not any(s.kind == kind for s in self.steps):
+                raise ValueError(f"needs at least one {kind} step")
+        return self
+
+
+# --- extension/extension.json (build lessons) -------------------------------------
+
+
+class Extension(_Model):
+    title: NonEmptyStr
+    prompt: NonEmptyStr
+    interface: NonEmptyStr
+    """Markdown: the names, arguments and behaviour the tests rely on."""
+    files: Annotated[list[RelativePath], Field(min_length=1)]
+    """The files the learner is expected to add or change; the ones in ``solution/``."""
+    difficulty: Literal["easy", "medium", "hard"]
+    hints: Annotated[list[NonEmptyStr], Field(min_length=1)]
+    """From gentle to nearly the answer."""
+    timeout: Annotated[int, Field(ge=1, le=600)] = 60
+    """Seconds the tests may take."""
 
 
 # --- quiz.json -----------------------------------------------------------------

@@ -1,0 +1,95 @@
+{
+  "steps": [
+    {
+      "id": "history-class",
+      "title": "Give the conversation a home",
+      "kind": "edit",
+      "why": "A plain list would work, but then every part of the program could change it in its own way. A small class gives the conversation one place to live and one way to grow.",
+      "file": "src/chatbuf/history.py",
+      "action": "create",
+      "code": "\"\"\"The messages of one conversation, oldest first.\"\"\"\n\nfrom chatbuf.message import Message\n\n\nclass History:\n    def __init__(self) -> None:\n        self.messages: list[Message] = []\n\n    def add(self, role: str, text: str) -> None:\n        self.messages.append(Message(role, text))\n",
+      "notes": [
+        {"lines": "7-8", "text": "Each history starts with its own empty list. The oldest message will be at index 0."},
+        {"lines": "10-11", "text": "`add` builds the `Message` itself, so callers only pass the role (who is speaking) and the text."}
+      ]
+    },
+    {
+      "id": "check-add",
+      "title": "Add your first message",
+      "kind": "checkpoint",
+      "why": "Before building on `History`, see that it holds what you put in.",
+      "run": "python -c \"from chatbuf.history import History; h = History(); h.add('user', 'hello'); print(h.messages)\"",
+      "expect": {
+        "shows": "A list with one `Message`, with your role and text in it.",
+        "contains": ["Message(role='user', text='hello')"]
+      }
+    },
+    {
+      "id": "estimate-tokens",
+      "title": "Let a message estimate its size",
+      "kind": "edit",
+      "why": "Counting tokens exactly needs the model's own tokenizer. A rough estimate of one token per four characters is enough to know when a conversation is getting too long.",
+      "file": "src/chatbuf/message.py",
+      "action": "insert_after",
+      "anchor": "    text: str",
+      "code": "\n    @property\n    def tokens(self) -> int:\n        return len(self.text) // 4 + 1",
+      "notes": [
+        {"lines": "2-3", "text": "`@property` lets you write `message.tokens` without parentheses, like a field."},
+        {"lines": "4", "text": "`//` divides and rounds down. The `+ 1` makes sure that even a very short message counts for something."}
+      ]
+    },
+    {
+      "id": "total-tokens",
+      "title": "Add up the whole history",
+      "kind": "edit",
+      "why": "The context window limits the whole conversation, not one message. So the history needs a total.",
+      "file": "src/chatbuf/history.py",
+      "action": "append",
+      "code": "\n    @property\n    def tokens(self) -> int:\n        return sum(message.tokens for message in self.messages)",
+      "notes": [
+        {"lines": "2-4", "text": "This goes inside the class, so keep the four spaces in front. It asks each message for its estimate and adds them up."}
+      ]
+    },
+    {
+      "id": "describe-package",
+      "title": "Say what the package can do now",
+      "kind": "edit",
+      "why": "The package's first line still promises something it can't do yet. Make it say what is true today.",
+      "file": "src/chatbuf/__init__.py",
+      "action": "replace",
+      "anchor": "\"\"\"A chat history that fits in a context window.\"\"\"",
+      "code": "\"\"\"A chat history that knows its size in tokens.\"\"\""
+    },
+    {
+      "id": "show-script",
+      "title": "Load a saved conversation",
+      "kind": "edit",
+      "why": "A script you can run shows the pieces working together on a real file.",
+      "file": "scripts/show.py",
+      "action": "create",
+      "code": "from pathlib import Path\n\nfrom chatbuf.history import History\n\nhistory = History()\nfor line in Path(\"data/transcript.txt\").read_text().splitlines():\n    role, text = line.split(\": \", 1)\n    history.add(role, text)\n\nprint(len(history.messages), \"messages,\", history.tokens, \"tokens\")\n",
+      "notes": [
+        {"lines": "7", "text": "Each line looks like `user: Where do I start?`. The `1` splits only at the first colon, so colons in the text are safe."}
+      ]
+    },
+    {
+      "id": "check-script",
+      "title": "See the size of a real conversation",
+      "kind": "checkpoint",
+      "why": "This uses everything you wrote in this lesson.",
+      "run": "python scripts/show.py",
+      "expect": {
+        "shows": "One line that says how many messages and how many tokens there are.",
+        "contains": ["4 messages, 24 tokens"]
+      }
+    },
+    {
+      "id": "commit",
+      "title": "Save your work",
+      "kind": "command",
+      "why": "The basis works. Commit it now, so you can always get back to this point while you try things in the extension.",
+      "run": "git add -A && git commit -m \"Add a chat history\"",
+      "expect": {"shows": "A line that starts with your branch name, followed by the files that changed."}
+    }
+  ]
+}

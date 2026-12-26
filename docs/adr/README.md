@@ -10,3 +10,4 @@
 | [0006](0006-name-synapto.md) | Name the project Synapto; publish on PyPI as `synapto-hub` | Accepted |
 | [0007](0007-choose-lesson-parts-at-debrief.md) | Let the developer choose a lesson's parts at `/debrief` time | Accepted |
 | [0008](0008-decision-lessons.md) | Decision lessons for code that isn't built yet, reviewed through `/decide` | Accepted |
+| [0009](0009-build-lessons.md) | Build lessons, in which the learner writes the code in their own editor | Accepted |
